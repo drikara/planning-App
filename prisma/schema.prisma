@@ -1,0 +1,518 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql" 
+  url      = env("DATABASE_URL")
+}
+
+// ========================================
+// AUTHENTIFICATION & UTILISATEURS
+// ========================================
+
+enum Role {
+  ADMIN              // Accès complet
+  PLANIFICATEUR      // Crée et modifie les plannings
+  RESPONSABLE_POLE   // Voit et valide son pôle
+  AGENT              // Consulte son planning
+}
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  emailVerified Boolean   @default(false)
+  name          String?
+  image         String?
+  role          Role      @default(AGENT)
+  
+  // Lien optionnel vers Agent (si l'utilisateur est aussi un agent planifié)
+  agent         Agent?    @relation("UserToAgent")
+  
+  // Better-Auth champs
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  
+  // Relations
+  sessions           Session[]
+  accounts           Account[]
+  polesResponsable   Pole[]              @relation("ResponsablePole")
+  planningsCrees     Planning[]          @relation("CreateurPlanning")
+  planningsValides   Planning[]          @relation("ValidateurPlanning")
+  demandesTraitees   DemandeConge[]      @relation("TraiteurDemande")
+  notificationsEnvoyees Notification[]   @relation("ExpediteurNotification")
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  userId       String
+  expiresAt    DateTime
+  token        String   @unique
+  ipAddress    String?
+  userAgent    String?
+  
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  
+  user              User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  @@unique([provider, providerAccountId])
+}
+
+// ========================================
+// STRUCTURE ORGANISATIONNELLE
+// ========================================
+
+enum TypePole {
+  CALL_CENTER
+  BACK_OFFICE
+  SMC_FIXE
+  SMC_MOBILE
+  RESEAUX_SOCIAUX
+  AGENCE
+  GALERIE
+}
+
+model Pole {
+  id                    String     @id @default(cuid())
+  nom                   String     @unique
+  type                  TypePole
+  description           String?
+  
+  // Responsable du pôle (User avec role RESPONSABLE_POLE)
+  responsableId         String?
+  responsable           User?      @relation("ResponsablePole", fields: [responsableId], references: [id])
+  
+  // Configuration horaires
+  horaireDebut          String     @default("08:00") // Ex: "07:00"
+  horaireFin            String     @default("17:00") // Ex: "22:00"
+  heuresJournalieres    Float      @default(8.0)     // 6, 7 ou 8h selon le pôle
+  dureeMinimumPause     Int        @default(60)      // Pause en minutes
+  joursOuvrables        String     @default("1,2,3,4,5") // Lundi=1 à Dimanche=7
+  
+  // Configuration Call Center
+  tauxAbsenteisme       Float      @default(0.1)     // 10% par défaut
+  effectifTheorique     Int?       // Effectif idéal pour atteindre objectifs
+  
+  // Rythme de planification
+  rythmeHebdomadaire    Int        @default(1)       // 1=hebdo, 2=bimensuel
+  
+  // Agences : localisation
+  estAgence             Boolean    @default(false)
+  ville                 String?    // "Abidjan", "Bouaké", etc.
+  adresse               String?
+  
+  // Relations
+  agents                Agent[]
+  plannings             Planning[]
+  previsions            PrevisionFlux[]
+  
+  createdAt             DateTime   @default(now())
+  updatedAt             DateTime   @updatedAt
+}
+
+enum StatutAgent {
+  CDI
+  INTERIMAIRE
+  STAGIAIRE
+}
+
+model Agent {
+  id                String          @id @default(cuid())
+  matricule         String          @unique
+  nom               String
+  prenoms           String
+  email             String          @unique
+  telephone         String?
+  statut            StatutAgent     @default(CDI)
+  dateEmbauche      DateTime        @default(now())
+  actif             Boolean         @default(true)
+  
+  // Groupe de rotation (1 ou 2 pour alternance Matin/Après-midi)
+  groupe            Int?            // 1 ou 2
+  
+  // Pôle d'appartenance (One-to-Many)
+  poleId            String
+  pole              Pole            @relation(fields: [poleId], references: [id])
+  
+  // Lien optionnel vers User (si l'agent se connecte)
+  userId            String?         @unique
+  user              User?           @relation("UserToAgent", fields: [userId], references: [id])
+  
+  // Relations
+  disponibilites    Disponibilite[]
+  absences          Absence[]
+  demandesConge     DemandeConge[]
+  formations        Formation[]     @relation("AgentFormation")
+  planningSlots     PlanningSlot[]
+  planningsVus      PlanningVu[]
+  notifications     Notification[]  @relation("DestinataireNotification")
+  
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  
+  @@index([poleId])
+  @@index([actif])
+}
+
+// ========================================
+// PLANIFICATION
+// ========================================
+
+enum StatutPlanning {
+  BROUILLON        // En cours de création
+  EN_VALIDATION    // Envoyé au responsable
+  APPROUVE         // Validé par responsable
+  PUBLIE           // Envoyé aux agents
+  ARCHIVE          // Passé
+}
+
+model Planning {
+  id                String          @id @default(cuid())
+  titre             String          // Ex: "Planning Semaine 47 - Call Center"
+  
+  // Période couverte
+  dateDebut         DateTime
+  dateFin           DateTime
+  
+  // Pôle concerné
+  poleId            String
+  pole              Pole            @relation(fields: [poleId], references: [id])
+  
+  // Workflow
+  statut            StatutPlanning  @default(BROUILLON)
+  
+  // Créateur et validateur
+  createurId        String
+  createur          User            @relation("CreateurPlanning", fields: [createurId], references: [id])
+  validateurId      String?
+  validateur        User?           @relation("ValidateurPlanning", fields: [validateurId], references: [id])
+  dateValidation    DateTime?
+  datePublication   DateTime?
+  
+  // Notes
+  commentaire       String?
+  
+  // Relations
+  slots             PlanningSlot[]
+  vus               PlanningVu[]
+  historique        PlanningHistory[]
+  
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+  
+  @@index([poleId, dateDebut])
+  @@index([statut])
+}
+
+enum TypeSlot {
+  TRAVAIL
+  REPOS
+  FORMATION
+  ABSENCE
+}
+
+enum Periode {
+  JOURNEE_COMPLETE // 8h-17h
+  MATIN            // 8h-12h
+  APRES_MIDI       // 13h-17h
+  HORAIRE_ETENDU   // Ex: 7h-22h pour Réseaux Sociaux
+}
+
+model PlanningSlot {
+  id                String      @id @default(cuid())
+  
+  // Lien vers le planning parent
+  planningId        String
+  planning          Planning    @relation(fields: [planningId], references: [id], onDelete: Cascade)
+  
+  // Agent concerné
+  agentId           String
+  agent             Agent       @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  
+  // Date et horaires
+  date              DateTime    // Ex: 2025-11-18
+  heureDebut        String?     // Ex: "08:00" (null si repos)
+  heureFin          String?     // Ex: "17:00"
+  pauseMinutes      Int         @default(0) // Pause en minutes
+  
+  // Type de créneau
+  type              TypeSlot    @default(TRAVAIL)
+  periode           Periode     @default(JOURNEE_COMPLETE)
+  
+  // Notes spécifiques
+  commentaire       String?
+  
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  
+  // Index pour performance
+  @@index([planningId, date])
+  @@index([agentId, date])
+  @@index([date, type])
+}
+
+// Traçabilité : qui a vu son planning
+model PlanningVu {
+  id           String   @id @default(cuid())
+  planningId   String
+  planning     Planning @relation(fields: [planningId], references: [id], onDelete: Cascade)
+  agentId      String
+  agent        Agent    @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  vuLe         DateTime @default(now())
+  
+  @@unique([planningId, agentId])
+  @@index([planningId])
+}
+
+// Historique des modifications d'un planning
+enum ActionPlanning {
+  CREATION
+  MODIFICATION
+  VALIDATION
+  PUBLICATION
+  ANNULATION
+}
+
+model PlanningHistory {
+  id              String         @id @default(cuid())
+  planningId      String
+  planning        Planning       @relation(fields: [planningId], references: [id], onDelete: Cascade)
+  
+  action          ActionPlanning
+  modifiePar      String         // userId
+  dateAction      DateTime       @default(now())
+  
+  // Détails du changement (JSON)
+  ancienneValeur  String?        // JSON stringifié
+  nouvelleValeur  String?        // JSON stringifié
+  commentaire     String?
+  
+  @@index([planningId, dateAction])
+}
+
+// ========================================
+// PRÉVISIONS (CALL CENTER)
+// ========================================
+
+model PrevisionFlux {
+  id              String   @id @default(cuid())
+  
+  poleId          String
+  pole            Pole     @relation(fields: [poleId], references: [id], onDelete: Cascade)
+  
+  // Date et créneau
+  date            DateTime
+  heureDebut      String   // Ex: "08:00"
+  heureFin        String   // Ex: "12:00"
+  
+  // Prévisions
+  nombreAppels    Int      // Nombre d'appels prévus
+  nombreAgents    Int      // Nombre d'agents requis pour respecter SLA
+  
+  // Source
+  source          String   @default("Data Scientist") // Ou "Historique", "Manuel"
+  confidence      Float?   // Niveau de confiance de la prévision (0-1)
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([poleId, date])
+  @@index([date])
+}
+
+// ========================================
+// DISPONIBILITÉS & CONTRAINTES
+// ========================================
+
+model Disponibilite {
+  id                String      @id @default(cuid())
+  
+  agentId           String
+  agent             Agent       @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  
+  // Période de disponibilité
+  dateDebut         DateTime
+  dateFin           DateTime
+  
+  // Est disponible ou pas ?
+  estDisponible     Boolean     @default(true)
+  
+  // Raison si indisponible
+  motif             String?
+  
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  
+  @@index([agentId, dateDebut, dateFin])
+}
+
+enum TypeAbsence {
+  CONGE
+  MALADIE
+  CONGE_SANS_SOLDE
+  FORMATION_EXTERNE
+  AUTRE
+}
+
+model Absence {
+  id                String      @id @default(cuid())
+  
+  agentId           String
+  agent             Agent       @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  
+  type              TypeAbsence
+  dateDebut         DateTime
+  dateFin           DateTime
+  
+  // Validation (pour absences déjà effectives, ex: maladie)
+  estApprouve       Boolean     @default(false)
+  approuvePar       String?     // userId du validateur
+  dateApprobation   DateTime?
+  
+  motif             String?
+  justificatif      String?     // URL du document
+  
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  
+  @@index([agentId, dateDebut, dateFin])
+}
+
+// ========================================
+// DEMANDES DE CONGÉ (WORKFLOW)
+// ========================================
+
+enum StatutDemande {
+  EN_ATTENTE
+  APPROUVE
+  REFUSE
+  ANNULE
+}
+
+model DemandeConge {
+  id                  String         @id @default(cuid())
+  
+  agentId             String
+  agent               Agent          @relation(fields: [agentId], references: [id], onDelete: Cascade)
+  
+  // Période demandée
+  dateDebut           DateTime
+  dateFin             DateTime
+  motif               String?
+  
+  // Statut
+  statut              StatutDemande  @default(EN_ATTENTE)
+  
+  // Traitement par le responsable
+  traitePar           String?        // userId
+  traiteur            User?          @relation("TraiteurDemande", fields: [traitePar], references: [id])
+  dateTratement       DateTime?
+  commentaireRefus    String?
+  
+  // Impact sur planning
+  impactEffectif      Boolean        @default(false) // Si refusé car impact sur effectif
+  planningConcerneId  String?        // Si demande pour un planning déjà publié
+  
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+  
+  @@index([agentId, statut])
+  @@index([statut, dateDebut])
+}
+
+// ========================================
+// FORMATIONS
+// ========================================
+
+enum TypeFormation {
+  INITIALE          // Formation d'intégration
+  CONTINUE          // Formation continue
+  COACHING          // Coaching individuel
+  CERTIFICATION     // Certification
+}
+
+model Formation {
+  id                String         @id @default(cuid())
+  titre             String
+  description       String?
+  type              TypeFormation  @default(CONTINUE)
+  
+  // Dates
+  dateDebut         DateTime
+  dateFin           DateTime
+  
+  // Durée et fréquence
+  heuresTotal       Float?         // Nombre d'heures total
+  
+  // Agents concernés (Many-to-Many)
+  participants      Agent[]        @relation("AgentFormation")
+  
+  // Formateur
+  formateur         String?
+  plateforme        String         @default("Teams")
+  lienReunion       String?
+  
+  // Statut
+  estTermine        Boolean        @default(false)
+  
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+  
+  @@index([dateDebut, dateFin])
+}
+
+// ========================================
+// NOTIFICATIONS
+// ========================================
+
+enum TypeNotification {
+  PLANNING_PUBLIE
+  PLANNING_MODIFIE
+  DEMANDE_CONGE_APPROUVEE
+  DEMANDE_CONGE_REFUSEE
+  FORMATION_PLANIFIEE
+  RAPPEL_DISPONIBILITE
+  ALERTE_EFFECTIF
+  AUTRE
+}
+
+model Notification {
+  id             String             @id @default(cuid())
+  
+  // Destinataire
+  destinataireId String
+  destinataire   Agent              @relation("DestinataireNotification", fields: [destinataireId], references: [id], onDelete: Cascade)
+  
+  // Expéditeur (système ou utilisateur)
+  expediteurId   String?
+  expediteur     User?              @relation("ExpediteurNotification", fields: [expediteurId], references: [id])
+  
+  // Contenu
+  type           TypeNotification
+  titre          String
+  message        String
+  lien           String?            // Lien vers la ressource concernée
+  
+  // Statut
+  lu             Boolean            @default(false)
+  dateLecture    DateTime?
+  
+  createdAt      DateTime           @default(now())
+  
+  @@index([destinataireId, lu])
+  @@index([createdAt])
+}
